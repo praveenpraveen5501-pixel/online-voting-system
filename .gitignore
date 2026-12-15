@@ -1,0 +1,24 @@
+# Local configuration and voter/election data
+**/.env
+**/.env.*
+!**/.env.example
+**/instance/
+**/uploads/
+*.db
+*.sqlite
+*.sqlite3
+
+# Dependencies, generated output, and caches
+**/node_modules/
+**/.venv/
+**/venv/
+**/dist/
+**/dist-ssr/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/coverage/
+*.py[cod]
+*.log
+.coverage
