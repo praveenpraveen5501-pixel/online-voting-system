@@ -36,7 +36,7 @@ export function AdminForgotPasswordPage() {
     try {
       const response = await api.auth.requestAdminPasswordReset({ email: normalizedEmail })
       setMessage(response.message)
-      setResetToken(response.reset_token)
+      setResetToken(response.reset_token ?? null)
     } catch (err) {
       setError(
         err instanceof ApiError

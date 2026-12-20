@@ -1,6 +1,6 @@
 # Online Voting System – Backend
 
-A Flask + SQLite educational prototype for small community, college, club and department elections. It implements voter/admin/auditor roles, eligibility, candidate management, ballot submission, result publication, audit logs and reporting.
+A Flask educational prototype for small community, college, club and department elections. SQLite is used for local development; PostgreSQL is supported for deployment. It implements voter/admin/auditor roles, eligibility, candidate management, ballot submission, result publication, audit logs and reporting.
 
 > **Important limitation:** This is a learning prototype, not a secure or certified election system. Remote voting has serious identity, coercion, device-compromise and secrecy risks. The eligibility record and ballot are stored in separate tables without a direct voter foreign key, but this alone does **not** provide cryptographic anonymity, unlinkability, tamper-proofing or end-to-end verifiability. Do not use for public/statutory elections or high-stakes elections.
 
@@ -17,7 +17,45 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
-Edit `.env` and set a unique `SECRET_KEY`, `FRONTEND_ORIGIN`, and a one-time `INITIAL_ADMIN_SETUP_KEY`. Generate the setup key with `python -c "import secrets; print(secrets.token_urlsafe(32))"` and keep it private. The default database is created automatically in the Flask instance folder.
+Edit `.env` and set a unique `SECRET_KEY`, `FRONTEND_ORIGINS`, and a one-time `INITIAL_ADMIN_SETUP_KEY`. Generate the setup key with `python -c "import secrets; print(secrets.token_urlsafe(32))"` and keep it private. Local SQLite databases are created automatically in the Flask instance folder when `AUTO_CREATE_DB=true`.
+
+## Production database and migrations
+
+For PostgreSQL, set `APP_ENV=production`, provide `SECRET_KEY` and the provider's `DATABASE_URL` through the service environment, and set `AUTO_CREATE_DB=false`. PostgreSQL URLs using `postgres://` or `postgresql://` are normalized to the installed Psycopg 3 SQLAlchemy driver. Production startup rejects SQLite, debug mode, automatic table creation, placeholder/short secret keys, and missing, duplicate, wildcard, or non-HTTPS frontend origins. Set `FRONTEND_ORIGINS` to exactly the two deployed HTTPS origins, with no trailing slash.
+
+Production sessions use `HttpOnly`, `Secure`, `SameSite=None` cookies for cross-origin portal requests. Unsafe API requests require an `X-CSRF-Token`; the frontend obtains a session-bound token from `GET /api/auth/csrf` before sending them. Production always enables CSRF and secure cookies. Never put secrets in frontend `VITE_` variables.
+
+Apply schema migrations as a release/pre-deploy step:
+
+```sh
+flask --app run db upgrade
+```
+
+The initial migration creates the schema for a new empty database. It cannot be downgraded because doing so would delete voting records. Do not run `db upgrade` against the existing SQLite database. For an already populated SQLite deployment, first make and verify a separate backup, then use the migration/import procedure below. The original SQLite file is never modified by the import tool.
+
+### SQLite backup and PostgreSQL import
+
+`scripts/migrate_sqlite_to_postgres.py` first creates a separate SQLite backup through SQLite's backup API, verifies its integrity, schema, and row counts, and writes a JSON report containing schema/constraint metadata and counts (not row contents). With no `--execute`, it performs no destination import. When explicitly enabled, it requires an empty, migrated PostgreSQL database; the import is transactional, preserves primary-key values, checks source/destination row counts and foreign-key relationships, and aborts on schema mismatch or a nonempty destination. Extra legacy tables are copied from reflected source schemas. Unknown or incompatible columns stop the import for manual review.
+
+Example PowerShell backup/report-only rehearsal (choose new paths that do not already exist):
+
+```powershell
+$source = (Resolve-Path .\instance\online_voting.db).Path
+$stamp = Get-Date -Format yyyyMMdd-HHmmss
+$backup = Join-Path $env:USERPROFILE "ovs-backups\online_voting-$stamp.sqlite"
+$report = Join-Path $env:USERPROFILE "ovs-backups\online_voting-$stamp-report.json"
+python .\scripts\migrate_sqlite_to_postgres.py --source $source --backup $backup --report $report
+```
+
+Only after reviewing the verified backup/report, rehearsing against a disposable PostgreSQL database, and receiving explicit approval, apply migrations to an empty PostgreSQL database and run the importer with `--execute` and its `DATABASE_URL` environment variable set. Do not point it at a populated or production destination. If import verification fails, the transaction rolls back; the SQLite source remains untouched. For rollback after a successful rehearsal, keep the application on its existing database and discard/restore only the separately created disposable PostgreSQL target. Production cutover and existing data migration require explicit approval.
+
+For a production WSGI server, install `requirements.txt` and start:
+
+```sh
+gunicorn --bind 0.0.0.0:$PORT run:app
+```
+
+The migration command must run before the service starts against a fresh PostgreSQL database. `GET /api/health` checks database connectivity with a lightweight query and returns HTTP 503 when the database is unavailable.
 
 ## Seed demo data and run
 For a normal setup, set `INITIAL_ADMIN_SETUP_KEY` in the backend `.env`, start the backend and frontend, and open `http://localhost:3000`. Choose **Admin Portal → Create New Admin Account** and enter the private setup key, administrator name, email, and a password of at least 12 characters. Setup closes automatically once an administrator exists. Remove the setup key from `.env` after the first admin is created.
@@ -37,7 +75,11 @@ The seed command has no built-in passwords and requires credentials from your lo
 All demo voters are approved and eligible for both seeded elections.
 
 ### Admin password recovery
-The **Forgot Password** page uses a single-use token that expires after 15 minutes. No email sender is configured, so the backend only issues and returns a reset token when `FLASK_DEBUG=true`, SQLite is active, and the request comes from a loopback address. The token is stored as a SHA-256 hash and is never logged. Outside that local-development configuration, the API reports that no email was sent and does not change the password.
+When SMTP is configured, the **Forgot Password** API returns the same generic response for known and unknown administrator email addresses. Reset tokens are random, single-use, expire after 15 minutes, and only SHA-256 token hashes are stored. The raw token is delivered only inside the reset email link, placed in the URL fragment so it is not sent to the web server in the HTTP request. Email delivery errors are logged by exception type only; a failed delivery consumes the generated token. Requests are rate-limited per hashed email and client address using the shared database.
+
+Configure these backend variables through the deployment environment (never frontend `VITE_` variables): `ADMIN_PORTAL_URL`, `MAIL_SERVER`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_DEFAULT_SENDER`, and either `MAIL_USE_TLS=true` or `MAIL_USE_SSL=true` (not both). For example, port 587 normally uses STARTTLS and port 465 normally uses implicit TLS. In production, `ADMIN_PORTAL_URL` must be the Admin Static Site HTTPS origin and one of the two allowed `FRONTEND_ORIGINS`. The optional limits are `PASSWORD_RESET_IP_RATE_LIMIT` (default 20), `PASSWORD_RESET_EMAIL_RATE_LIMIT` (default 5), and `PASSWORD_RESET_RATE_WINDOW_SECONDS` (default 3600).
+
+If mail is not fully configured, production recovery returns HTTP 503 without creating a token. The existing local-only recovery remains available only with debug mode, SQLite, and a loopback client; only that local development response contains a reset token.
 
 Local recovery steps:
 ```powershell
@@ -63,7 +105,7 @@ pytest -q
 ```
 
 ## API conventions
-Send JSON request bodies with `Content-Type: application/json`. Login uses a server-side Flask session cookie. For a browser frontend, send requests with credentials enabled (for example, `fetch(url, { credentials: "include" })`). CORS is restricted to `FRONTEND_ORIGIN`.
+Send JSON request bodies with `Content-Type: application/json`. Login uses Flask's signed, `HttpOnly` session cookie. For a browser frontend, send requests with credentials enabled (for example, `fetch(url, { credentials: "include" })`) and include the session's `X-CSRF-Token` on unsafe requests. CORS is restricted to `FRONTEND_ORIGINS` (with the singular `FRONTEND_ORIGIN` retained as a development fallback).
 
 ### Authentication
 - `POST /api/auth/register` – `{ "full_name": "A User", "email": "a@example.com", "password": "at-least-8-chars" }`
@@ -72,7 +114,7 @@ Send JSON request bodies with `Content-Type: application/json`. Login uses a ser
 - `GET /api/auth/me`
 - `GET /api/auth/admin-setup-status` and `POST /api/auth/admin-setup` – one-time-key-protected first administrator setup; disabled after an admin exists.
 - `POST /api/auth/admin-register` – create an admin in explicitly enabled local development only (`FLASK_DEBUG=true`, `ADMIN_REGISTRATION_ENABLED=true`, SQLite, and loopback client).
-- `POST /api/auth/admin/request-password-reset` and `POST /api/auth/admin/reset-password` – development-only local reset flow until email delivery is configured.
+- `POST /api/auth/admin/request-password-reset` and `POST /api/auth/admin/reset-password` – email-based production recovery, or loopback-only local development recovery when mail is unavailable.
 - `POST /api/auth/send-otp` and `POST /api/auth/verify-otp` – return 501 until an SMTP delivery provider is implemented/configured.
 
 ### Voter
@@ -110,17 +152,15 @@ Send JSON request bodies with `Content-Type: application/json`. Login uses a ser
 - `GET /api/auditor/elections/<id>/results`
 - `GET /api/auditor/audit-logs`
 - `GET /api/results/<id>` – published results only
-- `GET /api/health`
+- `GET /api/health` – backend and database connectivity check
 
 ## Frontend integration
-Use the API base URL above and include session credentials. Keep the frontend origin equal to `FRONTEND_ORIGIN`. Never store admin credentials in frontend source code.
+Use the API base URL above and include session credentials. Add both deployed static-site origins to the backend `FRONTEND_ORIGINS` allowlist. Never store admin credentials in frontend source code.
 
 ## Known limitations / production hardening
-- OTP endpoints are intentionally disabled (501); SMTP delivery and verification must be implemented before relying on OTP.
-- Admin password recovery returns 501 outside local debug+SQLite until a real email delivery provider is configured.
+- SMTP delivery must be configured and tested in the Render environment before relying on email recovery. OTP verification endpoints remain intentionally disabled (501).
 - No production-grade identity proofing, cryptographic ballot secrecy, independent audit, coercion resistance or end-to-end verifiability.
 - SQLite is suitable for a local demo, not high-concurrency election operations.
-- Rate limiting and CSRF middleware are not enabled in this initial local API build; add a production-grade limiter and a deliberate CSRF strategy before deployment.
 - HTTPS, secure secret management, backup/restore drills, security review and accessibility testing are required before any real deployment.
 - Candidate image upload endpoint is not implemented; candidate photo field can store a future managed asset path.
 - Do not expose raw ballot table records through APIs.

@@ -8,6 +8,7 @@ from ..helpers import json_body, error, audit
 
 bp = Blueprint("voting", __name__, url_prefix="/api/voter")
 
+
 @bp.post("/elections/<int:election_id>/vote")
 @roles_required("voter")
 def cast_vote(election_id):
@@ -17,7 +18,9 @@ def cast_vote(election_id):
     election = db.session.get(Election, election_id)
     if not election: return error("Election not found", 404)
     if election.current_status() != "active": return error("Election is not currently active", 403)
-    eligibility = ElectionEligibility.query.filter_by(election_id=election_id, voter_id=user.id).with_for_update().first()
+    eligibility = ElectionEligibility.query.filter_by(
+        election_id=election_id, voter_id=user.id
+    ).first()
     if not eligibility or eligibility.eligibility_status != "eligible":
         return error("You are not eligible for this election", 403)
     if eligibility.has_voted:
@@ -26,9 +29,20 @@ def cast_vote(election_id):
     if not candidate or candidate.election_id != election_id:
         return error("Select a valid candidate for this election")
     try:
-        # Eligibility is marked separately from the ballot. No voter ID is stored on the ballot.
-        eligibility.has_voted = True
-        eligibility.voted_at = utcnow()
+        claimed = ElectionEligibility.query.filter_by(
+            election_id=election_id,
+            voter_id=user.id,
+            eligibility_status="eligible",
+            has_voted=False,
+        ).update(
+            {"has_voted": True, "voted_at": utcnow()},
+            synchronize_session=False,
+        )
+        if claimed != 1:
+            db.session.rollback()
+            return error("A vote has already been recorded for this election", 409)
+
+        # Keep voter identity separate from the ballot record.
         ballot = Ballot(election_id=election_id, candidate_id=candidate.id,
                         protected_vote_reference=secrets.token_hex(32),
                         receipt_id="RCPT-" + secrets.token_hex(10).upper())

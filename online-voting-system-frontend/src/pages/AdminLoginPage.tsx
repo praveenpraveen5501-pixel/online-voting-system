@@ -26,7 +26,7 @@ export function AdminLoginPage() {
   const [submitting, setSubmitting] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
-  if (!loading && user) {
+  if (!loading && user && (!submitting || user.role === 'admin')) {
     return <Navigate to={getHomePathForRole(user.role)} replace />
   }
 
@@ -46,9 +46,7 @@ export function AdminLoginPage() {
       const loggedInUser = await login(trimmedEmail, password)
       if (loggedInUser.role !== 'admin') {
         await logout()
-        setErrorMsg(
-          'This login page is for administrators only. Please sign in through the standard login page.',
-        )
+        setErrorMsg('This login page is for administrators only.')
         return
       }
       navigate('/admin', { replace: true })
@@ -153,12 +151,14 @@ export function AdminLoginPage() {
               Create New Admin Account
             </Link>
           </div>
-          <div>
-            Voter or Auditor?{' '}
-            <Link to="/login" className="font-semibold text-[#2563EB] hover:underline">
-              Standard Login
-            </Link>
-          </div>
+          {import.meta.env.MODE !== 'admin' ? (
+            <div>
+              Voter or Auditor?{' '}
+              <Link to="/login" className="font-semibold text-[#2563EB] hover:underline">
+                Standard Login
+              </Link>
+            </div>
+          ) : null}
           <div>
             <Link
               to="/admin/forgot-password"

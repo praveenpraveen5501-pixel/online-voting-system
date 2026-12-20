@@ -129,3 +129,9 @@ class AdminPasswordResetToken(db.Model):
     consumed_at = db.Column(db.DateTime(timezone=True))
     created_at = db.Column(db.DateTime(timezone=True), default=utcnow, nullable=False)
 
+
+class PasswordResetRateLimit(db.Model):
+    __tablename__ = "password_reset_rate_limits"
+    key_hash = db.Column(db.String(64), primary_key=True)
+    window_started_at = db.Column(db.DateTime(timezone=True), nullable=False, index=True)
+    request_count = db.Column(db.Integer, nullable=False)

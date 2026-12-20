@@ -48,16 +48,27 @@ async function request<T>(
   options: RequestInit & { skipUnauthorizedEvent?: boolean } = {},
 ): Promise<T> {
   const { skipUnauthorizedEvent, headers, ...fetchOptions } = options
+  const method = (fetchOptions.method ?? (fetchOptions.body ? 'POST' : 'GET')).toUpperCase()
+  let csrfToken: string | null = null
+
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    const csrfResponse = await request<{ csrf_token: string }>('/api/auth/csrf', {
+      skipUnauthorizedEvent: true,
+    })
+    csrfToken = csrfResponse.csrf_token
+  }
+
+  const requestHeaders = new Headers(headers)
+  if (fetchOptions.body) requestHeaders.set('Content-Type', 'application/json')
+  if (csrfToken) requestHeaders.set('X-CSRF-Token', csrfToken)
 
   let response: Response
   try {
     response = await fetch(buildApiUrl(path), {
       credentials: 'include',
       ...fetchOptions,
-      headers: {
-        ...(fetchOptions.body ? { 'Content-Type': 'application/json' } : {}),
-        ...headers,
-      },
+      method,
+      headers: requestHeaders,
     })
   } catch {
     throw new ApiError(
@@ -172,7 +183,7 @@ export const api = {
       }),
 
     requestAdminPasswordReset: (data: { email: string }) =>
-      request<{ message: string; reset_token: string; expires_at: string }>(
+      request<{ message: string; reset_token?: string; expires_at?: string }>(
         '/api/auth/admin/request-password-reset',
         {
           method: 'POST',

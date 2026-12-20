@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 def app():
     app = create_app({"TESTING": True, "DEBUG": False, "SECRET_KEY": "test-secret",
         "SQLALCHEMY_DATABASE_URI": "sqlite://",
+        "FRONTEND_ORIGINS": ["https://admin.example.test", "https://voter.example.test"],
         "INITIAL_ADMIN_SETUP_KEY": "test-initial-admin-key-that-is-at-least-thirty-two-characters",
         "ADMIN_REGISTRATION_ENABLED": False,
         "UPLOAD_FOLDER": "/tmp/ovs-test-uploads",

@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:admin": "tsc -b && vite build --mode admin --outDir dist-admin",
+    "build:voter": "tsc -b && vite build --mode voter --outDir dist-voter",
     "lint": "oxlint",
     "preview": "vite preview"
   },

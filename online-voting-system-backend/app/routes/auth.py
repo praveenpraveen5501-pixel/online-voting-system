@@ -1,12 +1,18 @@
 import hashlib
 import ipaddress
 import secrets
+import smtplib
 from datetime import timedelta, timezone
 from flask import Blueprint, current_app, request, session, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
 from ..extensions import db
 from ..models import AdminPasswordResetToken, User, VoterProfile, OTPVerification, utcnow
 from ..helpers import json_body, error, audit, valid_email
+from ..services.email_service import (
+    admin_password_reset_email_is_configured,
+    send_admin_password_reset_email,
+)
+from ..services.rate_limit import admin_password_reset_is_rate_limited
 
 bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 
@@ -63,6 +69,7 @@ def login():
         return error("Account is not active", 403)
     session.clear()
     session["user_id"] = user.id
+    session["_csrf_token"] = secrets.token_urlsafe(32)
     audit(user, "login", "User logged in")
     db.session.commit()
     return jsonify({"message": "Login successful", "user": user.public_dict()})
@@ -168,19 +175,80 @@ def register_admin():
 
 @bp.post("/admin/request-password-reset")
 def request_admin_password_reset():
-    if not _local_password_recovery_enabled():
-        response = jsonify({
-            "error": "Password reset email delivery is not configured; no reset email was sent."
-        })
-        response.headers["Cache-Control"] = "no-store"
-        return response, 501
-
     data = json_body()
     email = data.get("email", "")
-    if not isinstance(email, str) or not email.strip():
+    if not valid_email(email):
         return error("A valid administrator email address is required")
 
-    user = User.query.filter_by(email=email.strip().lower(), role="admin").first()
+    email = email.strip().lower()
+    email_delivery_configured = admin_password_reset_email_is_configured(
+        current_app.config
+    )
+    local_recovery_enabled = _local_password_recovery_enabled()
+    if not email_delivery_configured and not local_recovery_enabled:
+        response = jsonify({
+            "error": "Administrator password recovery is unavailable because email delivery is not configured."
+        })
+        response.headers["Cache-Control"] = "no-store"
+        return response, 503
+
+    if admin_password_reset_is_rate_limited(
+        email,
+        request.remote_addr,
+        current_app.config,
+    ):
+        response = jsonify({
+            "error": "Too many password reset requests. Please try again later."
+        })
+        response.headers["Cache-Control"] = "no-store"
+        return response, 429
+
+    user = User.query.filter_by(
+        email=email,
+        role="admin",
+        account_status="active",
+    ).first()
+
+    if email_delivery_configured:
+        if user:
+            now = utcnow()
+            AdminPasswordResetToken.query.filter_by(
+                user_id=user.id,
+                consumed_at=None,
+            ).update(
+                {AdminPasswordResetToken.consumed_at: now},
+                synchronize_session=False,
+            )
+            token = secrets.token_urlsafe(32)
+            reset_record = AdminPasswordResetToken(
+                user_id=user.id,
+                token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                expires_at=now + timedelta(minutes=15),
+            )
+            db.session.add(reset_record)
+            audit(user, "admin_password_reset_requested", "Administrator password reset requested")
+            db.session.commit()
+
+            try:
+                send_admin_password_reset_email(current_app.config, email, token)
+            except (OSError, smtplib.SMTPException) as exc:
+                current_app.logger.warning(
+                    "Administrator password reset email delivery failed (%s).",
+                    type(exc).__name__,
+                )
+                reset_record.consumed_at = utcnow()
+                db.session.commit()
+
+        response = jsonify({
+            "message": (
+                "If an active administrator account matches this address, "
+                "password reset instructions will be sent."
+            )
+        })
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return response, 202
+
     if not user:
         return error("No administrator exists with that email address", 404)
 
@@ -210,13 +278,6 @@ def request_admin_password_reset():
 
 @bp.post("/admin/reset-password")
 def reset_admin_password():
-    if not _local_password_recovery_enabled():
-        response = jsonify({
-            "error": "Password reset email delivery is not configured; no password was changed."
-        })
-        response.headers["Cache-Control"] = "no-store"
-        return response, 501
-
     data = json_body()
     token = data.get("token", "")
     password = data.get("password", "")

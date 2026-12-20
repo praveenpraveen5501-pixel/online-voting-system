@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { KeyRound, Lock } from 'lucide-react'
@@ -10,13 +10,25 @@ export function AdminResetPasswordPage() {
   const location = useLocation()
   const navigate = useNavigate()
   const routeState = location.state as { resetToken?: unknown } | null
+  const fragmentToken = new URLSearchParams(location.hash.replace(/^#/, '')).get('token')
   const [token, setToken] = useState(
-    typeof routeState?.resetToken === 'string' ? routeState.resetToken : '',
+    typeof routeState?.resetToken === 'string'
+      ? routeState.resetToken
+      : fragmentToken ?? '',
   )
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+
+  useEffect(() => {
+    if (fragmentToken) {
+      navigate('/admin/reset-password', {
+        replace: true,
+        state: { resetToken: fragmentToken },
+      })
+    }
+  }, [fragmentToken, navigate])
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()

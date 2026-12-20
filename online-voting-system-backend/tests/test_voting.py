@@ -12,6 +12,89 @@ def test_vote_once(client, app):
     assert again.status_code == 409
 
 
+def test_concurrent_vote_requests_record_only_one_ballot(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from sqlalchemy import event
+    from app import create_app
+    from app.extensions import db
+    from app.models import User, Election, Candidate, ElectionEligibility, Ballot
+    from datetime import datetime, timedelta, timezone
+
+    app = create_app({
+        "TESTING": True,
+        "DEBUG": False,
+        "SECRET_KEY": "test-secret",
+        "SQLALCHEMY_DATABASE_URI": f"sqlite:///{tmp_path / 'concurrent-votes.sqlite'}",
+        "FRONTEND_ORIGINS": ["https://admin.example.test", "https://voter.example.test"],
+    })
+    with app.app_context():
+        db.create_all()
+        admin = User(full_name="Admin", email="admin@test.local", role="admin")
+        admin.set_password("Password123!")
+        voter = User(full_name="Voter", email="voter@test.local", role="voter")
+        voter.set_password("Password123!")
+        db.session.add_all([admin, voter])
+        db.session.flush()
+        now = datetime.now(timezone.utc)
+        election = Election(
+            title="Concurrent vote test",
+            category="Community",
+            start_time=now - timedelta(minutes=1),
+            end_time=now + timedelta(minutes=30),
+            created_by=admin.id,
+        )
+        db.session.add(election)
+        db.session.flush()
+        candidate = Candidate(election_id=election.id, name="Candidate A")
+        db.session.add_all([
+            candidate,
+            ElectionEligibility(election_id=election.id, voter_id=voter.id),
+        ])
+        db.session.commit()
+        election_id = election.id
+        candidate_id = candidate.id
+        engine = db.engine
+
+    eligibility_reads = Barrier(2)
+
+    def wait_after_eligibility_read(conn, cursor, statement, parameters, context, executemany):
+        if (
+            statement.lstrip().upper().startswith("SELECT")
+            and "ELECTION_ELIGIBILITY" in statement.upper()
+        ):
+            eligibility_reads.wait(timeout=10)
+
+    event.listen(engine, "after_cursor_execute", wait_after_eligibility_read)
+
+    clients = [app.test_client(), app.test_client()]
+    for test_client in clients:
+        assert login(test_client, "voter@test.local").status_code == 200
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            responses = list(executor.map(
+                lambda test_client: test_client.post(
+                    f"/api/voter/elections/{election_id}/vote",
+                    json={"candidate_id": candidate_id},
+                ),
+                clients,
+            ))
+    finally:
+        event.remove(engine, "after_cursor_execute", wait_after_eligibility_read)
+
+    assert sorted(response.status_code for response in responses) == [201, 409]
+    with app.app_context():
+        assert Ballot.query.filter_by(election_id=election_id).count() == 1
+        eligibility = ElectionEligibility.query.filter_by(
+            election_id=election_id
+        ).one()
+        assert eligibility.has_voted is True
+        db.session.remove()
+        db.drop_all()
+        engine.dispose()
+
+
 def test_future_admin_election_is_returned_by_voter_api(client, app):
     from datetime import datetime, timedelta, timezone
 
@@ -64,7 +147,81 @@ def test_admin_endpoint_requires_admin(client):
     assert client.get("/api/admin/dashboard").status_code == 403
 
 def test_health(client):
-    assert client.get("/api/health").json["status"] == "ok"
+    response = client.get("/api/health")
+    assert response.status_code == 200
+    assert response.json == {
+        "status": "ok",
+        "database": "ok",
+        "service": "online-voting-system-backend",
+    }
+
+
+def test_health_reports_database_unavailable_and_recovers(client, app):
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+    from app.extensions import db
+
+    with app.app_context():
+        engine = db.engine
+
+    def fail_health_probe(conn, cursor, statement, parameters, context, executemany):
+        if statement.strip().upper() == "SELECT 1":
+            raise OperationalError(statement, parameters, RuntimeError("simulated outage"))
+
+    event.listen(engine, "before_cursor_execute", fail_health_probe)
+    try:
+        response = client.get("/api/health")
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_health_probe)
+
+    assert response.status_code == 503
+    assert response.json["status"] == "unavailable"
+    assert response.json["database"] == "unavailable"
+    assert client.get("/api/health").status_code == 200
+
+
+def test_results_are_hidden_until_admin_publishes_after_voting(client, app):
+    from datetime import datetime, timedelta, timezone
+    from app.extensions import db
+    from app.models import Election
+
+    election_id = app.test_ids["election"]
+    results_url = f"/api/results/{election_id}"
+    assert client.get(results_url).status_code == 404
+
+    login(client, "voter@test.local")
+    vote = client.post(
+        f"/api/voter/elections/{election_id}/vote",
+        json={"candidate_id": app.test_ids["candidate"]},
+    )
+    assert vote.status_code == 201
+    assert client.get(results_url).status_code == 404
+    assert client.post(
+        f"/api/admin/elections/{election_id}/publish-results"
+    ).status_code == 403
+
+    client.post("/api/auth/logout")
+    login(client, "admin@test.local")
+    with app.app_context():
+        election = db.session.get(Election, election_id)
+        election.end_time = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.session.commit()
+
+    published = client.post(
+        f"/api/admin/elections/{election_id}/publish-results"
+    )
+    assert published.status_code == 200
+    result = client.get(results_url)
+    assert result.status_code == 200
+    assert result.json["votes_cast"] == 1
+    assert result.json["candidates"] == [{
+        "candidate_id": app.test_ids["candidate"],
+        "candidate_name": "Candidate A",
+        "votes": 1,
+        "percentage": 100.0,
+    }]
+    assert "voter_id" not in result.json
+    assert "email" not in result.json
 
 
 def test_initial_admin_setup_flow(client, app):
@@ -426,7 +583,7 @@ def test_admin_reset_token_is_not_available_from_a_non_loopback_client(app, clie
         json={"email": "admin@test.local"},
         environ_base={"REMOTE_ADDR": "192.0.2.10"},
     )
-    assert response.status_code == 501
+    assert response.status_code == 503
     assert "reset_token" not in response.json
 
 
@@ -435,8 +592,8 @@ def test_admin_password_reset_is_not_available_without_local_mail_delivery(clien
         "/api/auth/admin/request-password-reset",
         json={"email": "admin@test.local"},
     )
-    assert response.status_code == 501
-    assert "no reset email was sent" in response.json["error"]
+    assert response.status_code == 503
+    assert "email delivery is not configured" in response.json["error"]
     assert "reset_token" not in response.json
 
 
